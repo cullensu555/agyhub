@@ -213,6 +213,15 @@ bash build.sh
 
 ### 发版
 
+> **提交前请先自查敏感信息**：本仓库公开，推上去就等于永久泄露。
+> 不要提交本机路径（`/Users/<名字>`）、局域网 / 公网 IP、访问口令、CSRF token、
+> SSH key、根 CA 私钥，以及调试时硬编码的会话 id。
+> 机械检查（输出为空再提交）：
+>
+> ```bash
+> git diff --cached -U0 | grep -nE '/Users/|172\.|192\.168|10\.[0-9]+\.|token=|csrf|Cookie:|BEGIN .*PRIVATE'
+> ```
+
 ```bash
 cd menubar
 

@@ -1302,10 +1302,111 @@ fn doctor() {
 // 服务主循环
 // ============================================================
 
+/// 把 RLIMIT_NOFILE 软限制提到 16384（受硬限制约束）。
+///
+/// 只动软限制，不动硬限制：硬限制是非 root 用户能设的天花板，
+/// 改它需要特权，而且没必要 —— 16384 对本项目绰绰有余。
+///
+/// 失败不致命：打印实际值就好，服务继续跑。
+fn raise_fd_limit() {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        tracing::warn!("读取文件句柄上限失败，跳过提升");
+        return;
+    }
+
+    const TARGET: libc::rlim_t = 16384;
+    if rl.rlim_cur >= TARGET {
+        tracing::info!(
+            "文件句柄上限已是 {}（无需提升）",
+            rl.rlim_cur
+        );
+        return;
+    }
+
+    // 不能超过硬限制；硬限制是 RLIM_INFINITY 时直接用目标值。
+    let want = if rl.rlim_max == libc::RLIM_INFINITY {
+        TARGET
+    } else {
+        TARGET.min(rl.rlim_max)
+    };
+
+    let new = libc::rlimit {
+        rlim_cur: want,
+        rlim_max: rl.rlim_max,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } == 0 {
+        tracing::info!("文件句柄上限已提升：{} → {}", rl.rlim_cur, want);
+    } else {
+        tracing::warn!(
+            "提升文件句柄上限失败（当前 {}，想提到 {}）：{}",
+            rl.rlim_cur,
+            want,
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// 定期把 fd 水位写进日志，形成可回看的趋势。
+///
+/// 泄漏是缓慢累积的，事后只有一句「accept 失败」根本看不出从什么时候开始涨。
+/// 这里每 10 分钟记一行「当前 fd / 上限」，平时是噪音，出事时就是完整曲线：
+/// 拿日志里的数字一除，就能算出每小时涨多少、大概多久会撞顶。
+fn spawn_fd_watchdog() {
+    tokio::spawn(async {
+        // 首行稍晚一点，避开启动时的各种临时 fd。
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut last = 0usize;
+        loop {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let soft = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+                rl.rlim_cur as usize
+            } else {
+                0
+            };
+            let open = crate::server::open_fd_count();
+            // 只在明显增长时才记，避免日志变成每 10 分钟一行的垃圾。
+            // 涨了 32 个以上、或超过上限 60%，才值得写一笔。
+            let grew = open > last + 32;
+            let high = soft > 0 && open * 100 / soft >= 60;
+            if grew || high || last == 0 {
+                tracing::info!(
+                    "fd 水位: {}/{}（{:>3}%）",
+                    open,
+                    soft,
+                    if soft > 0 { open * 100 / soft } else { 0 }
+                );
+                last = open;
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    });
+}
+
 async fn run(port_arg: Option<u16>, ssh_target: Option<String>) {
     let kind = if ssh_target.is_some() { Kind::SshWeb } else { Kind::Web };
     let me = std::process::id();
     let dir = data_dir();
+
+    // ---- 先把文件句柄上限提上去 ----
+    //
+    // macOS 上从 App / Finder 启动的进程，RLIMIT_NOFILE 软限制可能只有
+    // 2560 左右。本项目每个浏览器标签页要占 6 条永不结束的流式订阅，
+    // 手机常驻 + 电脑多标签 + 刷新叠加，很容易撞到这个数 ——
+    // 一旦撞上，accept() 开始报 EMFILE，所有新连接被拒，
+    // 表现是「TCP 能连上、TLS 握不上」，页面彻底打不开，且自己爬不出来。
+    //
+    // 这里把软限制尽量提到 16384（受硬限制约束）。不写死 8192：
+    // 有些系统硬限制就是 10240，硬设 16384 会失败。
+    // 提高上限不掩盖任何 bug，是任何长驻网络服务的标准做法；
+    // 真正的连接泄漏已在 server.rs 里逐条修掉。
+    raise_fd_limit();
 
     // ---- 同类服务已在运行：不重复启动 ----
     //
@@ -1545,6 +1646,9 @@ async fn run(port_arg: Option<u16>, ssh_target: Option<String>) {
         }
     }
     println!();
+
+    // fd 水位定期记一行，出事时能看出是从什么时候开始涨的。
+    spawn_fd_watchdog();
 
     if let Err(e) = server::serve(listener, tls, ctx).await {
         run_fail(kind, me, format!("服务异常退出: {}", e));

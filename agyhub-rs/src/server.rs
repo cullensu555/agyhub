@@ -149,8 +149,23 @@ async fn send_flow(
         let cap = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
             Some(Ok(n)) => n,
             Some(Err(e)) => return Err(e.into()),
-            // None 表示流已关闭，不再继续
-            None => return Ok(()),
+            // ⚠️ None = 流已被对端 RST / 整条连接已断，**不能再返回 Ok**。
+            //
+            // 这里原来返回 Ok(())，调用方（send_flow(...).await? 和
+            // ws_tunnel 里的 .is_err()）都以为"发完了，一切正常"，
+            // 于是继续死等上游下一包数据。浏览器早就刷新走人了，
+            // 上游又静默不推 —— 这条任务和它握着的上游 socket 就永久挂住。
+            // 这就是 fd 耗尽（accept 报 EMFILE）的根因之一：
+            // 用户每次刷新页面都在漏一条上游连接。
+            //
+            // 改成报错，让调用方立刻跳出循环、drop 掉上游连接。
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "h2 stream closed by peer",
+                )
+                .into())
+            }
         };
 
         let take = cap.min(data.len());
@@ -175,6 +190,137 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("0.0.0.0", port)).await
 }
 
+/// 读当前进程的 fd 上限（软限制 / 硬限制）。
+fn fd_limits() -> (u64, u64) {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let ok = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0;
+    if ok {
+        (rl.rlim_cur as u64, rl.rlim_max as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+/// 数一下当前进程打开了多少个 fd（供 main 的水位日志复用）。
+///
+/// 用 `fcntl(fd, F_GETFD)` 逐个探：
+///   - 返回 -1 且 errno 是 EBADF ⇒ 这个号没被占用；
+///   - 其他情况（含 EINTR）⇒ 认为被占用。
+/// 不依赖 `lsof`（部分公司电脑上被管控软件拦截，见 AGENTS.md 第 7 条）。
+pub fn open_fd_count() -> usize {
+    let (soft, _) = fd_limits();
+    // 软限制为 0 或异常大时给个合理上限，避免扫上百万次。
+    let upper = if soft == 0 {
+        65536
+    } else {
+        soft.min(65536) as usize
+    };
+    let mut n = 0;
+    for fd in 0..upper as libc::c_int {
+        let r = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if r != -1 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// fd 耗尽时的诊断快照（节流：30 秒最多一条）。
+///
+/// EMFILE 之后 accept 会每 100ms 失败一次，不节流的话一分钟就是 600 条，
+/// 日志立刻被淹没，反而看不到真正的信息。
+pub fn log_fd_diagnosis_throttled() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 30 && last != 0 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    log_fd_diagnosis();
+}
+
+/// fd 耗尽时的诊断快照，直接写进日志，方便事后定位。
+///
+/// 输出三样东西：
+///   1. 软 / 硬限制 —— 撞顶时到底顶在哪个数上；
+///   2. 当前打开的 fd 数 —— 和上限对照；
+///   3. 到上游端口的连接数 —— 判断是不是上游连接堆积（本项目的典型病灶）。
+///
+/// 第 3 项用 `getpeername` 判断对端是不是回环，不依赖 `lsof`
+/// （部分公司电脑上被管控软件拦截，见 AGENTS.md 第 7 条）。
+fn log_fd_diagnosis() {
+    let (soft, hard) = fd_limits();
+    let open = open_fd_count();
+    let (to_upstream, total_tcp) = count_loopback_conns();
+
+    tracing::error!(
+        "文件句柄耗尽！accept 失败 | 上限: 软={} 硬={} | 已用 fd: {}/{} | \
+         回环连接(疑似上游堆积): {} 条 | 本进程 TCP 连接总数: {} 条",
+        soft,
+        hard,
+        open,
+        soft.max(1),
+        to_upstream,
+        total_tcp
+    );
+
+    if soft > 0 && open + 16 >= soft as usize {
+        tracing::error!(
+            "→ 已顶到上限，新连接全部会被拒。请把本行前后的日志整段发出来排查"
+        );
+    }
+}
+
+/// 统计本进程当前的 TCP 连接：返回 (到上游的连接数, 总数)。
+///
+/// 「到上游」= 对端是 127.0.0.1 的连接（上游 language_server 永远在回环）。
+fn count_loopback_conns() -> (usize, usize) {
+    let (soft, _) = fd_limits();
+    let upper = if soft == 0 {
+        65536
+    } else {
+        soft.min(65536) as usize
+    };
+    let mut to_up = 0;
+    let mut total = 0;
+    for fd in 0..upper as libc::c_int {
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            continue;
+        }
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let r = unsafe {
+            libc::getpeername(
+                fd,
+                &mut ss as *mut _ as *mut libc::sockaddr,
+                &mut len,
+            )
+        };
+        if r != 0 {
+            continue; // 不是 socket（普通文件等）
+        }
+        total += 1;
+        // 判断对端是不是回环（AF_INET 的 127.0.0.0/8）
+        if ss.ss_family == libc::AF_INET as libc::sa_family_t {
+            let sin = unsafe { &*(&ss as *const _ as *const libc::sockaddr_in) };
+            let ip = u32::from_be(sin.sin_addr.s_addr);
+            // 127.0.0.0/8 ⇒ 最高字节是 127
+            if ip >> 24 == 127 {
+                to_up += 1;
+            }
+        }
+    }
+    (to_up, total)
+}
+
 /// 启动 HTTPS/HTTP2 服务。
 pub async fn serve(
     listener: TcpListener,
@@ -189,7 +335,20 @@ pub async fn serve(
             Err(e) => {
                 // 文件句柄耗尽（EMFILE）时 accept 会立刻反复失败，
                 // 不歇一下就是一个打满 CPU 的死循环。
-                tracing::warn!("accept 失败: {}", e);
+                //
+                // 顺手打一份 fd 快照：下次再撞这个错，日志里直接就有
+                // 「上限多少 / 当前用了多少 / 多少条在等上游」，
+                // 不用再 SSH 上去手工数。
+                // 只在 EMFILE / ENFILE 时打，避免刷屏；节流到 30 秒一次，
+                // 否则成百上千次失败会把日志写爆。
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EMFILE) | Some(libc::ENFILE)
+                ) {
+                    log_fd_diagnosis_throttled();
+                } else {
+                    tracing::warn!("accept 失败: {}", e);
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -214,6 +373,51 @@ pub async fn serve(
 type TlsStream = tokio_rustls::server::TlsStream<TcpStream>;
 
 async fn serve_conn(stream: TlsStream, ctx: Arc<Ctx>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 底层 TCP 开 keepalive：手机锁屏、切 Wi-Fi/5G 时对端不发 FIN/RST，
+    // 连接会变成半开状态。没有 keepalive 的话内核永远不认为它死了，
+    // 它名下的流式订阅也就永远不会触发取消 —— 上游 socket 随着一起漏。
+    //
+    // 参数取「30 秒空闲开始探测、10 秒一次、连续 3 次无响应判死」：
+    // 大约 1 分钟内清掉死连接，对正常使用（页面常开着）没有影响。
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.get_ref().0.as_raw_fd();
+        let on: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &on as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let idle: libc::c_int = 30;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPALIVE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let intvl: libc::c_int = 10;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let cnt: libc::c_int = 3;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
     // enable_connect_protocol：声明支持 RFC 8441 extended CONNECT。
     // 浏览器在 HTTP/2 下就用这个（`:protocol: websocket`）发起 WebSocket。
     // 不声明的话浏览器会退回 HTTP/1.1 另开一条连接，白白占掉一个槽位 ——
@@ -224,6 +428,49 @@ async fn serve_conn(stream: TlsStream, ctx: Arc<Ctx>) -> Result<(), Box<dyn std:
         .initial_connection_window_size(8 * 1024 * 1024)
         .handshake(stream)
         .await?;
+
+    // ---- HTTP/2 应用层心跳 ----
+    //
+    // h2 0.4 没有内建 keep_alive 选项，但提供了 `ping_pong()` 句柄：
+    // 拿出来之后可以脱离 `accept()` 循环单独发 PING。
+    //
+    // 为什么必须有心跳：`conn.accept()` 只在收到新请求时返回。手机锁屏、
+    // 换网、拔网线时对端不会发 FIN/RST，连接就静静挂在那里，服务端毫无察觉，
+    // 它名下那 6 条流式订阅继续各占一条上游 socket —— 这就是 fd 耗尽的源头。
+    //
+    // PING 收不到 PONG ⇒ 连接已死 ⇒ 主动 shutdown，`accept()` 返回 None，
+    // 循环退出，所有子流被取消，上游 socket 随之释放。
+    //
+    // 和 TCP keepalive 是两层保险：keepalive 管内核判死，
+    // 这里管「TCP 还通但前端已经不响应」。
+    let ping_task = match conn.ping_pong() {
+        Some(mut pp) => Some(tokio::spawn(async move {
+            let mut fails = 0u32;
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                // ping() 是 async，内部会等对端回 PONG；超时或连接断开即报错。
+                let r = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    pp.ping(h2::Ping::opaque()),
+                )
+                .await;
+                match r {
+                    Ok(Ok(_pong)) => fails = 0,
+                    // ping 本身报错 = 连接已断，直接退出（accept 循环也会跟着结束）
+                    Ok(Err(_)) => break,
+                    // 超时：累计，连续 3 次判定死连接
+                    Err(_) => {
+                        fails += 1;
+                        if fails >= 3 {
+                            tracing::info!("HTTP/2 心跳连续 3 次超时，关闭这条连接");
+                            break;
+                        }
+                    }
+                }
+            }
+        })),
+        None => None,
+    };
 
     while let Some(result) = conn.accept().await {
         match result {
@@ -242,6 +489,9 @@ async fn serve_conn(stream: TlsStream, ctx: Arc<Ctx>) -> Result<(), Box<dyn std:
                 break;
             }
         }
+    }
+    if let Some(t) = ping_task {
+        t.abort();
     }
     Ok(())
 }
@@ -377,7 +627,19 @@ async fn handle(
     up.send_request(method.as_str(), &path, &headers, &req_body, port)
         .await?;
 
-    let head = up.read_head().await?;
+    // 等响应头时也要能被浏览器取消。
+    //
+    // 场景：请求已经发给上游，浏览器在这十几毫秒里刷新了。
+    // 上游还没回响应头（流式接口可能一直不回），如果只是 `up.read_head().await`
+    // 就会一直等上游 —— 上游不吭声就一直挂着。
+    // 这里用 select 同时等「浏览器 RST」和「上游响应头」，谁先到走谁。
+    let head = tokio::select! {
+        reset = std::future::poll_fn(|cx| respond.poll_reset(cx)) => {
+            tracing::debug!("等上游响应头时浏览器已取消（{:?}），放弃该请求", reset);
+            return Ok(());
+        }
+        h = up.read_head() => h?,
+    };
     let mode = proxy::BodyMode::from_head(&head);
 
     // ---- HTML 需要整段读完才能注入 ----
@@ -432,7 +694,23 @@ async fn handle(
 
     let mut m = mode;
     loop {
-        match up.next_chunk(m).await? {
+        // ⚠️ 必须同时监听浏览器侧的 RST_STREAM。
+        //
+        // 原来这里只有 `up.next_chunk(m).await?`：浏览器刷新 / 关标签页后，
+        // 只要上游暂时没数据可推，这个 await 就永远挂着，永远不会去发数据，
+        // 也就永远发现不了浏览器已经走了 —— 任务和上游 socket 一起泄漏。
+        //
+        // 现在把「等上游数据」和「等浏览器取消」放在同一个 select 里：
+        // 谁先就绪走谁，浏览器一刷新就立刻退出循环、drop 上游连接。
+        let chunk = tokio::select! {
+            // 浏览器取消（RST_STREAM 或整条连接断开）
+            reset = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+                tracing::debug!("流式转发：浏览器侧已取消（{:?}），关闭上游连接", reset);
+                return Ok(());
+            }
+            r = up.next_chunk(m) => r?,
+        };
+        match chunk {
             Some(chunk) => {
                 if let proxy::BodyMode::Length(rem) = m {
                     m = proxy::BodyMode::Length(rem.saturating_sub(chunk.len()));
@@ -730,7 +1008,18 @@ async fn ws_tunnel(
     // 等上游读方向结束，保证 tail 与后续数据都发完再返回。
     // 不 await 的话函数返回会 drop respond，那条 stream 被 RST，
     // 浏览器侧看到的是「连接突然断开」。
-    let _ = to_browser.await;
+    //
+    // ⚠️ 但**不能无限等**：浏览器已经走了，上游（尤其经 SSH 隧道转发的远端）
+    // 可能迟迟不回 EOF。原来这里是无条件 `to_browser.await`，
+    // 结果就是浏览器关一次页面就漏一条到上游的 socket。
+    // 给一个短宽限：够把最后几包发完就行，超时直接 abort 掉，
+    // 两个半连接随任务结束一起释放。
+    match tokio::time::timeout(Duration::from_secs(5), to_browser).await {
+        Ok(_) => {}
+        Err(_) => {
+            tracing::debug!("WebSocket 收尾超时（浏览器已断开），强制释放上游连接");
+        }
+    }
     Ok(())
 }
 
