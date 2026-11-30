@@ -8,8 +8,8 @@
 #
 # ⚠ version / sha256 由 menubar/release.sh 在发版时自动改写，不要手改。
 cask "agyhub" do
-  version "1.3.1"
-  sha256 "c0eeb53df86b9dcc167795d11e1d2f5ef5b0c7d395c269416c859f074444d008"
+  version "1.3.2"
+  sha256 "dbbf9a9cdac07dff7305eecc4f5284212285ff4d3490443a2a66c438978c88b3"
 
   url "https://github.com/cullensu555/agyhub/releases/download/v#{version}/AgyHub-#{version}.dmg"
   name "AgyHub"
